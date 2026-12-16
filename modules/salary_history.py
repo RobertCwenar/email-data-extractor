@@ -18,10 +18,28 @@ class SalaryHistory:
         ] = {}
         self.salary_statistics = SalaryStatistics()
         self.history: list[SalaryHistoryRecord] = []
+        self._history_by_job: dict[
+            tuple[str, str],
+            list[tuple[datetime, SalaryHistoryRecord]],
+        ] = {}
 
     def process_history(self) -> None:
         history_data = self.db_read.get_salary_history()
         self.history = self.get_history(history_data)
+        self._history_by_job = {}
+
+        for offer in self.history:
+            if not offer.company or not offer.title or not offer.date:
+                continue
+
+            try:
+                offer_date = datetime.fromisoformat(offer.date)
+            except (ValueError, TypeError):
+                logger.warning("Invalid salary history date for offer %s", offer.id)
+                continue
+
+            key = (offer.company, offer.title)
+            self._history_by_job.setdefault(key, []).append((offer_date, offer))
         groups = self.group_history(self.history)
         self.statistics = {}
 
@@ -36,7 +54,7 @@ class SalaryHistory:
     def _to_float(self, value: Any) -> float | None:
         try:
             return float(value) if value not in (None, "") else None
-        except ValueError, TypeError:
+        except (ValueError, TypeError):
             return None
 
     def get_history(self, history_data: list[tuple[Any, ...]]) -> list[SalaryHistoryRecord]:
@@ -129,27 +147,20 @@ class SalaryHistory:
         if not company or not title or not date:
             return None
 
-        target_date = datetime.fromisoformat(date)
+        try:
+            target_date = datetime.fromisoformat(date)
+        except (ValueError, TypeError):
+            return None
 
+        key = (company, title)
         matches = []
 
-        for offer in self.history:
-            if offer.company != company:
-                continue
-
-            if offer.title != title:
-                continue
-
-            if offer.date == date:
+        for offer_date, offer in self._history_by_job.get(key, []):
+            if offer_date == target_date:
                 continue
 
             if offer.salary_min is None and offer.salary_max is None:
                 continue
-
-            if not offer.date:
-                continue
-
-            offer_date = datetime.fromisoformat(offer.date)
 
             difference = abs((target_date - offer_date).days)
 

@@ -1,5 +1,4 @@
 import logging
-import time
 from typing import Any
 
 from offer import JobClassification, JobContract
@@ -23,18 +22,15 @@ class JobClassificationService:
     async def process_jobs(self) -> None:
 
         jobs = self.db_query.get_jobs_for_classification()
-        total = len(jobs)
-        logger.info("Loaded %s jobs for classification", total)
+        classifications_by_title: dict[str, tuple[Any, ...] | None] = {}
 
-        for index, (offer_id, title, company, date) in enumerate(jobs, start=1):
+        for offer_id, title, company, date in jobs:
             if not title:
-                logger.info("Skipping classification %s/%s: offer_id=%s has no title", index, total, offer_id)
                 continue
 
-            started_at = time.monotonic()
-            logger.info("Classifying job %s/%s: offer_id=%s title=%r", index, total, offer_id, title)
-
-            cached = self.db_query.get_classification_by_title(title)
+            if title not in classifications_by_title:
+                classifications_by_title[title] = self.db_query.get_classification_by_title(title)
+            cached = classifications_by_title[title]
 
             if cached and cached[1]:
                 logger.debug(f"Classification cache: {title}")
@@ -44,6 +40,7 @@ class JobClassificationService:
                 logger.debug(f"New Classification: {title}")
                 level = self.classifier.classify_level(title)
                 category = await self.classifier.classify_category(title)
+                classifications_by_title[title] = (level, category)
 
             if self.db_query.job_details_exists(offer_id):
                 self.db_update.update_job_category(offer_id, category)
@@ -54,126 +51,88 @@ class JobClassificationService:
                     level,
                     category,
                 )
-            logger.info(
-                "Classified job %s/%s: offer_id=%s category=%s (%.2fs)",
-                index,
-                total,
-                offer_id,
-                category,
-                time.monotonic() - started_at,
-            )
 
-    async def process_salary_estimations(self, offer_ids: set[int]) -> None:
+    async def process_salary_estimations(self, offer_ids: set[int]) -> set[int]:
         contracts = self.db_query.get_job_contracts_for_salary_estimator()
         contracts = [contract for contract in contracts if contract[1] in offer_ids]
 
-        logger.info("Loaded %s new-offer contracts for salary estimation", len(contracts))
-        with self.db_query.db._connect() as conn:
-            for index, (contract_id, offer_id, title, company, date, level, category) in enumerate(contracts, start=1):
-                logger.info(
-                    "Estimating salary %s/%s: contract_id=%s offer_id=%s", index, len(contracts), contract_id, offer_id
-                )
-                classification = JobClassification(
-                    offer_id=offer_id,
-                    clean_title=title,
-                    level=level,
-                    category=category,
-                )
+        logger.debug("Contracts for salary estimation: %s", len(contracts))
+        estimated_offers: dict[int, tuple[float | None, float | None, str, int]] = {}
+        contract_updates: list[tuple[str, str, str, float | None, float | None, int]] = []
 
-                salary_min, salary_max = self.salary_estimator.salary_logic(
-                    classification,
-                    company,
-                    title,
-                    date,
-                )
+        for contract_id, offer_id, title, company, date, level, category in contracts:
+            classification = JobClassification(
+                offer_id=offer_id,
+                clean_title=title,
+                level=level,
+                category=category,
+            )
 
-                logger.debug(f"Salary re-estimation for: {offer_id} {salary_min} {salary_max}")
+            salary_min, salary_max = self.salary_estimator.salary_logic(
+                classification,
+                company,
+                title,
+                date,
+            )
 
-                self.db_update.update_offer_salary(
-                    offer_id,
-                    salary_min,
-                    salary_max,
-                    salary_status="estimated",
-                    conn=conn,
-                )
+            logger.debug("Salary re-estimation for: %s %s %s", offer_id, salary_min, salary_max)
+            estimated_offers[offer_id] = (salary_min, salary_max, "estimated", offer_id)
+            contract_updates.append(("UoP", "PLN", "monthly", salary_min, salary_max, contract_id))
 
-                self.db_update.update_job_contract_salary(
-                    contract_id,
-                    "UoP",
-                    "PLN",
-                    "monthly",
-                    salary_min,
-                    salary_max,
-                    conn,
-                )
-                logger.info(
-                    "Salary estimated %s/%s: contract_id=%s range=%s-%s",
-                    index,
-                    len(contracts),
-                    contract_id,
-                    salary_min,
-                    salary_max,
-                )
+        if estimated_offers or contract_updates:
+            with self.db_query.db._connect() as conn:
+                if estimated_offers:
+                    self.db_update.update_offer_salaries(list(estimated_offers.values()), conn)
+                if contract_updates:
+                    self.db_update.update_job_contract_salaries(contract_updates, conn)
+
+        return set(estimated_offers)
 
     async def process_salary_selection(self, offer_ids: set[int]) -> None:
-        logger.info("Opening database connection for salary selection (%s offers)", len(offer_ids))
-        with self.db_query.db._connect() as conn:
-            for index, offer_id in enumerate(offer_ids, start=1):
-                logger.info("Selecting salary %s/%s: offer_id=%s", index, len(offer_ids), offer_id)
-                rows = self.db_query.get_job_contracts(offer_id, conn)
+        if not offer_ids:
+            return
 
-                contracts = []
+        rows = self.db_query.get_job_contracts_for_offers(offer_ids)
+        contracts_by_offer: dict[int, list[tuple[Any, ...]]] = {}
+        for row in rows:
+            contracts_by_offer.setdefault(row[1], []).append(row)
 
-                for row in rows:
-                    contract_id = row[0]
-                    contract = JobContract(
-                        offer_id=offer_id,
-                        contract_type=row[1],
-                        salary_currency=row[2],
-                        salary_period=row[3],
-                        salary_min_offer=row[4],
-                        salary_max_offer=row[5],
-                        salary_min_monthly=row[6],
-                        salary_max_monthly=row[7],
-                    )
-                    old_min_monthly = contract.salary_min_monthly
-                    old_max_monthly = contract.salary_max_monthly
+        contract_updates: list[tuple[float | None, float | None, int]] = []
+        offer_updates: dict[int, tuple[float | None, float | None, str, int]] = {}
 
-                    contract = self.salary_processor.normalize_salary(contract)
-
-                    if contract.salary_min_monthly != old_min_monthly or contract.salary_max_monthly != old_max_monthly:
-                        self.db_update.update_job_contract_monthly(
-                            contract_id,
-                            contract.salary_min_monthly,
-                            contract.salary_max_monthly,
-                            conn,
-                        )
-
-                    contracts.append(contract)
-
-                selected_contract = self.salary_processor.select_contract(contracts)
-                logger.debug(
-                    "Salary selection: offer_id=%s, selected=%s",
-                    offer_id,
-                    selected_contract,
+        for offer_id in sorted(offer_ids):
+            contracts = []
+            for row in contracts_by_offer.get(offer_id, []):
+                contract_id = row[0]
+                contract = JobContract(
+                    offer_id=offer_id,
+                    contract_type=row[2],
+                    salary_currency=row[3],
+                    salary_period=row[4],
+                    salary_min_offer=row[5],
+                    salary_max_offer=row[6],
+                    salary_min_monthly=row[7],
+                    salary_max_monthly=row[8],
                 )
-                if selected_contract:
-                    self.db_update.update_offer_salary(
-                        offer_id=offer_id,
-                        salary_min=selected_contract.salary_min_monthly,
-                        salary_max=selected_contract.salary_max_monthly,
-                        salary_status=self.salary_processor.get_salary_status(selected_contract),
-                        conn=conn,
-                    )
-                if selected_contract:
-                    logger.info(
-                        "Salary selected %s/%s: offer_id=%s status=%s monthly_range=%s-%s",
-                        index,
-                        len(offer_ids),
-                        offer_id,
-                        self.salary_processor.get_salary_status(selected_contract),
-                        selected_contract.salary_min_monthly,
-                        selected_contract.salary_max_monthly,
-                    )
-                else:
-                    logger.info("No salary contract selected %s/%s: offer_id=%s", index, len(offer_ids), offer_id)
+                old_monthly = (contract.salary_min_monthly, contract.salary_max_monthly)
+                contract = self.salary_processor.normalize_salary(contract)
+                new_monthly = (contract.salary_min_monthly, contract.salary_max_monthly)
+                if new_monthly != old_monthly:
+                    contract_updates.append((*new_monthly, contract_id))
+                contracts.append(contract)
+
+            selected_contract = self.salary_processor.select_contract(contracts)
+            logger.debug("Salary selection: offer_id=%s, selected=%s", offer_id, selected_contract)
+            if selected_contract:
+                offer_updates[offer_id] = (
+                    selected_contract.salary_min_monthly,
+                    selected_contract.salary_max_monthly,
+                    self.salary_processor.get_salary_status(selected_contract),
+                    offer_id,
+                )
+
+        with self.db_query.db._connect() as conn:
+            if contract_updates:
+                self.db_update.update_job_contract_monthlies(contract_updates, conn)
+            if offer_updates:
+                self.db_update.update_offer_salaries(list(offer_updates.values()), conn)

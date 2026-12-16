@@ -133,12 +133,17 @@ async def _run_pipeline(*, skip_scrapers: bool = False) -> None:
     logger.info("Starting job classification")
     await classification_service.process_jobs()
     logger.info("Job classification finished")
+
     logger.info("Starting salary estimations")
-    await classification_service.process_salary_estimations(new_offer_ids)
+    estimated_offer_ids = await classification_service.process_salary_estimations(new_offer_ids)
     logger.info("Salary estimations finished")
 
-    logger.info("Starting salary selection for %s newly added offers", len(new_offer_ids))
-    await classification_service.process_salary_selection(new_offer_ids)
+    salary_offer_ids = set(new_offer_ids)
+    salary_offer_ids.update(estimated_offer_ids)
+    salary_offer_ids.update(db_query.get_job_contract_offer_ids())
+
+    logger.info("Starting salary selection for %s offers", len(salary_offer_ids))
+    await classification_service.process_salary_selection(salary_offer_ids)
     logger.info("Salary selection finished")
 
     logger.info("ETL finished successfully")

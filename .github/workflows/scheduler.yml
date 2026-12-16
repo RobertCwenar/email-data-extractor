@@ -2,8 +2,7 @@ name: Daily job offer ETL
 
 on:
   schedule:
-    - cron: "45 4 * * 1-6"
-      timezone: "Europe/Warsaw"
+    - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -19,7 +18,7 @@ jobs:
     timeout-minutes: 70
     env:
       PLAYWRIGHT_HEADLESS: "1"
-      LINKEDIN_STORAGE_STATE_PATH: linkedni_storage_state.json
+      LINKEDIN_STORAGE_STATE_PATH: linkedin_storage_state.json
 
     steps:
       - name: Check out repository
