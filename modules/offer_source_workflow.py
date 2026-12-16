@@ -82,6 +82,8 @@ class OfferSourceWorkflow:
             filtered_offers = []
 
             for index, item in enumerate(offers, start=1):
+                if index == 1 or index % 50 == 0 or index == len(offers):
+                    logger.info("%s progress: %s/%s", source_name, index, len(offers))
                 if isinstance(item, dict):
                     offer = scraper_record_to_offer(item)
                     offer_text = ""
@@ -98,7 +100,6 @@ class OfferSourceWorkflow:
                 [offer for _, _, offer, _ in filtered_offers],
                 source_name,
             )
-
             for index, item, offer, offer_text in filtered_offers:
                 duplicate_key = (
                     offer.date,
@@ -120,21 +121,9 @@ class OfferSourceWorkflow:
                             offer.company,
                         )
                         continue
-
                 else:
                     offer.offer_status = self.offer_status.get_offer_status(offer)
-
-                    saved_offer_id = self.db_insert.save_offers(offer, source=source_name)
-
-                    if saved_offer_id is None:
-                        continue
-
-                    offer_id = saved_offer_id
-                    self.new_offer_ids.add(offer_id)
-
-                    batch_duplicates[duplicate_key] = (offer_id, False)
-
-                offer_ids.add(offer_id)
+                    offer_id = None
 
                 if isinstance(item, dict):
                     contracts = [scraper_record_to_contract(item)]
@@ -145,8 +134,6 @@ class OfferSourceWorkflow:
                     contracts = [JobContract(contract_type="UoP")]
 
                 for contract in contracts:
-                    contract.offer_id = offer_id
-
                     if source_kind == "email":
                         contract = self.salary_processor.resolve_contract_type(
                             contract,
@@ -155,8 +142,24 @@ class OfferSourceWorkflow:
 
                     self.salary_processor.normalize_salary(contract)
 
-                    self.db_insert.save_job_contract(contract)
+                if duplicate_data is None:
+                    offer_id = self.db_insert.save_offer_with_contracts(
+                        offer,
+                        source=source_name,
+                        contracts=contracts,
+                    )
 
+                    if offer_id is None:
+                        continue
+
+                    self.new_offer_ids.add(offer_id)
+
+                else:
+                    for contract in contracts:
+                        contract.offer_id = offer_id
+                        self.db_insert.save_job_contract(contract)
+
+                offer_ids.add(offer_id)
                 batch_duplicates[duplicate_key] = (offer_id, True)
 
         for parser in self.email_parsers:
