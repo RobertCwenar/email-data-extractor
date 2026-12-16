@@ -297,3 +297,28 @@ class QueryDB:
                 )
 
                 return cursor.fetchone()
+
+    def get_job_contracts_for_offers(self, offer_ids: set[int]) -> list[tuple[Any, ...]]:
+        if not offer_ids:
+            return []
+
+        with self.db._connect() as conn, conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT
+                    id,
+                    offer_id,
+                    contract_type,
+                    salary_currency,
+                    salary_period,
+                    salary_min_offer,
+                    salary_max_offer,
+                    salary_min_monthly,
+                    salary_max_monthly
+                FROM JobContracts
+                WHERE offer_id = ANY(%s)
+                ORDER BY offer_id, id
+                """,
+                (list(offer_ids),),
+            )
+            return cursor.fetchall()

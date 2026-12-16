@@ -70,3 +70,13 @@ class DBSchema:
         self.create_companies_table()
         self.create_job_details_table()
         self.create_job_contracts_table()
+        self.create_performance_indexes()
+
+    def create_performance_indexes(self) -> None:
+        with self.db._connect() as conn, conn.cursor() as cursor:
+            cursor.execute(
+                """
+                CREATE INDEX IF NOT EXISTS offers_source_duplicate_lookup_idx
+                ON Offers (date, title, company, source, id)
+                """
+            )
