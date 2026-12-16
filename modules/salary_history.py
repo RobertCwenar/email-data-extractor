@@ -34,7 +34,7 @@ class SalaryHistory:
 
             try:
                 offer_date = datetime.fromisoformat(offer.date)
-            except (ValueError, TypeError):
+            except ValueError, TypeError:
                 logger.warning("Invalid salary history date for offer %s", offer.id)
                 continue
 
@@ -54,7 +54,7 @@ class SalaryHistory:
     def _to_float(self, value: Any) -> float | None:
         try:
             return float(value) if value not in (None, "") else None
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             return None
 
     def get_history(self, history_data: list[tuple[Any, ...]]) -> list[SalaryHistoryRecord]:
@@ -149,7 +149,7 @@ class SalaryHistory:
 
         try:
             target_date = datetime.fromisoformat(date)
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             return None
 
         key = (company, title)

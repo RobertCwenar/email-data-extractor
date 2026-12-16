@@ -3,14 +3,14 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from modules.offer_source_workflow import OfferSourceWorkflow
-from offer import JobContract, JobOffer
+from offer import JobOffer
 
 
 def make_workflow(*, email_parsers=None, scrapers=None, offline_scrapers=False):
     db_query = MagicMock()
     db_query.find_same_source_duplicates_batch.return_value = {}
     db_insert = MagicMock()
-    db_insert.save_offers.return_value = 42
+    db_insert.save_offer_with_contracts.return_value = 42
     filter_service = MagicMock()
     filter_service.should_save.return_value = True
     offer_status = MagicMock()
@@ -45,7 +45,7 @@ async def test_filtered_offer_is_not_deduplicated_or_saved():
 
     assert result == set()
     db_query.find_same_source_duplicates_batch.assert_not_called()
-    db_insert.save_offers.assert_not_called()
+    db_insert.save_offer_with_contracts.assert_not_called()
     ai.validate_salary_api.assert_not_awaited()
 
 
@@ -63,7 +63,12 @@ async def test_offer_is_deduplicated_only_against_its_exact_source():
         [offer],
         "RocketJobs",
     )
-    db_insert.save_offers.assert_called_once_with(offer, source="RocketJobs")
+    db_insert.save_offer_with_contracts.assert_called_once()
+
+    save_args = db_insert.save_offer_with_contracts.call_args
+    assert save_args.args == (offer,)
+    assert save_args.kwargs["source"] == "RocketJobs"
+    assert isinstance(save_args.kwargs["contracts"], list)
     ai.validate_salary_api.assert_awaited_once_with("offer text")
 
 
@@ -78,10 +83,14 @@ async def test_email_offer_without_validated_salary_gets_empty_uop_contract():
 
     assert result == {42}
     offer_status.get_offer_status.assert_called_once_with(offer)
-    db_insert.save_offers.assert_called_once_with(offer, source="RocketJobs")
+    db_insert.save_offer_with_contracts.assert_called_once()
+
+    save_args = db_insert.save_offer_with_contracts.call_args
+    assert save_args.args == (offer,)
+    assert save_args.kwargs["source"] == "RocketJobs"
     ai.validate_salary_api.assert_awaited_once_with("offer text")
-    contract = db_insert.save_job_contract.call_args.args[0]
-    assert contract == JobContract(offer_id=42, contract_type="UoP")
+    contract = save_args.kwargs["contracts"][0]
+    assert contract.contract_type == "UoP"
     salary_processor.resolve_contract_type.assert_called_once_with(contract, "offer text")
     salary_processor.normalize_salary.assert_called_once_with(contract)
     parser.commit_processed_messages.assert_called_once_with()
@@ -94,7 +103,7 @@ async def test_email_cache_is_not_committed_when_saving_contract_fails():
     parser.fetch_offers = AsyncMock(return_value=[(offer, "offer text", "cache-1")])
     parser.commit_processed_messages = MagicMock()
     workflow, db_query, db_insert, _, _, _, _ = make_workflow(email_parsers=[parser])
-    db_insert.save_job_contract.side_effect = RuntimeError("temporary database failure")
+    db_insert.save_offer_with_contracts.side_effect = RuntimeError("temporary database failure")
 
     with pytest.raises(RuntimeError, match="temporary database failure"):
         await workflow.run()
@@ -120,8 +129,11 @@ async def test_scraper_offer_keeps_scraper_contract_and_skips_ai_validation():
     same_source_args = db_query.find_same_source_duplicates_batch.call_args.args
     assert same_source_args[0][0].title == "Engineer"
     assert same_source_args[1] == "scraper_linkedin"
-    contract = db_insert.save_job_contract.call_args.args[0]
-    assert contract.offer_id == 42
+    db_insert.save_offer_with_contracts.assert_called_once()
+    save_args = db_insert.save_offer_with_contracts.call_args
+    assert save_args.args[0].title == "Engineer"
+    assert save_args.kwargs["source"] == "scraper_linkedin"
+    contract = save_args.kwargs["contracts"][0]
     assert contract.contract_type == "UoP"
     assert contract.salary_min_offer is None
     ai.validate_salary_api.assert_not_awaited()
@@ -152,9 +164,13 @@ async def test_successful_scrape_ingests_existing_saved_offers_when_no_new_recor
     assert len(args[0]) == 1
     assert args[0][0].title == "Data Analyst"
     assert args[1] == "scraper_justjoinit"
-    db_insert.save_offers.assert_called_once()
-    assert db_insert.save_offers.call_args.args[0].title == "Data Analyst"
-    assert db_insert.save_offers.call_args.kwargs == {"source": "scraper_justjoinit"}
+    db_insert.save_offer_with_contracts.assert_called_once()
+    save_args = db_insert.save_offer_with_contracts.call_args
+    assert save_args.args[0].title == "Data Analyst"
+    assert save_args.kwargs["source"] == "scraper_justjoinit"
+    contracts = save_args.kwargs["contracts"]
+    assert len(contracts) == 1
+    assert contracts[0].contract_type == "UoP"
     ai.validate_salary_api.assert_not_awaited()
 
 
@@ -173,7 +189,6 @@ async def test_existing_same_source_offer_with_contract_is_not_inserted_again():
     result = await workflow.run()
 
     assert result == {42}
-    db_insert.save_offers.assert_not_called()
     db_insert.save_job_contract.assert_not_called()
     ai.validate_salary_api.assert_not_awaited()
 
@@ -193,10 +208,15 @@ async def test_existing_same_source_offer_without_contract_is_completed_in_place
     result = await workflow.run()
 
     assert result == {42}
-    db_insert.save_offers.assert_not_called()
+
+    db_insert.save_offer_with_contracts.assert_not_called()
+    db_insert.save_job_contract.assert_called_once()
+
     ai.validate_salary_api.assert_awaited_once_with("offer text")
+
     contract = db_insert.save_job_contract.call_args.args[0]
     assert contract.offer_id == 42
+    assert contract.contract_type == "UoP"
 
 
 @pytest.mark.asyncio
@@ -217,7 +237,7 @@ async def test_offline_scraper_loads_saved_offers_without_running_scraper():
     assert result == {42}
     scraper.run_scraper.assert_not_called()
     scraper.load_saved_offers.assert_called_once_with()
-    db_insert.save_offers.assert_called_once()
+    db_insert.save_offer_with_contracts.assert_called_once()
     ai.validate_salary_api.assert_not_awaited()
 
 
@@ -239,5 +259,5 @@ async def test_failed_scraper_uses_saved_output_and_continues():
 
     assert result == {42}
     scraper.load_saved_offers.assert_called_once_with()
-    db_insert.save_offers.assert_called_once()
+    db_insert.save_offer_with_contracts.assert_called_once()
     ai.validate_salary_api.assert_not_awaited()
