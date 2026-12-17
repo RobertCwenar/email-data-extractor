@@ -32,13 +32,20 @@ class Database:
         logger.info("Opening PostgreSQL connection pool")
         self._pool = ConnectionPool(
             conninfo=conninfo,
-            kwargs=connection_kwargs,
+            kwargs={
+                **connection_kwargs,
+                "keepalives": 1,
+                "keepalives_idle": 30,
+                "keepalives_interval": 10,
+                "keepalives_count": 3,
+            },
             min_size=1,
             max_size=3,
             timeout=10,
-            max_lifetime=600,
+            max_lifetime=300,
             max_idle=60,
             reconnect_timeout=20,
+            check=ConnectionPool.check_connection,
             name="job-etl",
             open=False,
         )

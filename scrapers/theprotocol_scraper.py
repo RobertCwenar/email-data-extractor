@@ -2,11 +2,19 @@ import logging
 import os
 from typing import Any
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import (
+    TimeoutError as PlaywrightTimeoutError,
+)
+from playwright.sync_api import (
+    sync_playwright,
+)
 
 from config import scraper_config
 from scrapers.base_scraper import BaseScraper
-from scrapers.scraper_offer_adapter import THEPROTOCOL_CARD_SELECTOR, theprotocol_card_to_record
+from scrapers.scraper_offer_adapter import (
+    THEPROTOCOL_CARD_SELECTOR,
+    theprotocol_card_to_record,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +51,7 @@ class TheProtocolScraper(BaseScraper):
                         wait_until="domcontentloaded",
                         timeout=60000,
                     )
+
                     logger.debug(
                         "theprotocol.it HTTP status: %s",
                         response.status if response else None,
@@ -51,10 +60,53 @@ class TheProtocolScraper(BaseScraper):
                     if response and response.status >= 400:
                         raise RuntimeError(f"theprotocol.it returned HTTP {response.status}: {url}")
 
-                    page.wait_for_selector(
-                        THEPROTOCOL_CARD_SELECTOR,
-                        timeout=30000,
-                    )
+                    # Accept cookies if the consent banner is displayed.
+                    try:
+                        page.get_by_role(
+                            "button",
+                            name="Akceptuję wszystkie",
+                        ).click(timeout=5000)
+
+                        page.wait_for_timeout(1500)
+                        logger.info("theprotocol.it: cookies accepted")
+
+                    except PlaywrightTimeoutError:
+                        logger.debug("theprotocol.it: cookie banner not displayed")
+
+                    # Wait for offer cards.
+                    try:
+                        page.wait_for_selector(
+                            THEPROTOCOL_CARD_SELECTOR,
+                            timeout=30000,
+                        )
+
+                    except PlaywrightTimeoutError:
+                        logger.error(
+                            "THEPROTOCOL DEBUG | title=%s",
+                            page.title(),
+                        )
+                        logger.error(
+                            "THEPROTOCOL DEBUG | url=%s",
+                            page.url,
+                        )
+                        logger.error(
+                            "THEPROTOCOL DEBUG | body=%s",
+                            page.locator("body").inner_text()[:3000],
+                        )
+
+                        page.screenshot(
+                            path="theprotocol_debug.png",
+                            full_page=True,
+                        )
+
+                        with open(
+                            "theprotocol_debug.html",
+                            "w",
+                            encoding="utf-8",
+                        ) as file:
+                            file.write(page.content())
+
+                        raise
 
                     previous_count = 0
                     stable_rounds = 0
@@ -67,6 +119,7 @@ class TheProtocolScraper(BaseScraper):
 
                         if current_count == previous_count:
                             stable_rounds += 1
+
                             if stable_rounds >= 2:
                                 break
                         else:
@@ -100,7 +153,7 @@ class TheProtocolScraper(BaseScraper):
                                 index,
                             )
 
-                    logger.debug(
+                    logger.info(
                         "theprotocol.it offers retrieved: %s",
                         len(offers),
                     )
