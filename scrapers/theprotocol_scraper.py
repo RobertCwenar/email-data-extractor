@@ -23,8 +23,11 @@ class TheProtocolScraper(BaseScraper):
     output_file = "filter_theprotocol_offers.json"
     source = "scraper_theprotocol"
 
+    NO_RESULTS_TEXT = "None of the offers meet your criteria."
+
     def __init__(self) -> None:
         self.urls = scraper_config.get_list(["scraper_theprotocolit", "urls"])
+
         self.headless = os.getenv("PLAYWRIGHT_HEADLESS", "1").strip().lower() not in {"0", "false", "no"}
 
     def get_offers_from_page(self, url: str) -> list[dict[str, Any]]:
@@ -52,70 +55,65 @@ class TheProtocolScraper(BaseScraper):
                         timeout=60000,
                     )
 
-                    logger.debug(
-                        "theprotocol.it HTTP status: %s",
-                        response.status if response else None,
-                    )
-
                     if response and response.status >= 400:
-                        raise RuntimeError(f"theprotocol.it returned HTTP {response.status}: {url}")
+                        raise RuntimeError(f"HTTP {response.status}: {url}")
 
-                    # Accept cookies if the consent banner is displayed.
+                    # Accept cookies.
                     try:
                         page.get_by_role(
                             "button",
                             name="Akceptuję wszystkie",
-                        ).click(timeout=5000)
+                        ).click(timeout=3000)
 
-                        page.wait_for_timeout(1500)
-                        logger.info("theprotocol.it: cookies accepted")
+                        logger.debug("theprotocol.it: cookies accepted")
 
                     except PlaywrightTimeoutError:
                         logger.debug("theprotocol.it: cookie banner not displayed")
 
-                    # Wait for offer cards.
+                    # Wait for either offers or an empty-results message.
                     try:
-                        page.wait_for_selector(
-                            THEPROTOCOL_CARD_SELECTOR,
-                            timeout=30000,
+                        page.wait_for_function(
+                            """
+                            (selector, noResultsText) => {
+                                const offers = document.querySelectorAll(selector);
+
+                                const bodyText = document.body?.innerText || "";
+
+                                return offers.length > 0 ||
+                                       bodyText.includes(noResultsText);
+                            }
+                            """,
+                            arg=[
+                                THEPROTOCOL_CARD_SELECTOR,
+                                self.NO_RESULTS_TEXT,
+                            ],
+                            timeout=15000,
                         )
 
                     except PlaywrightTimeoutError:
-                        logger.error(
-                            "THEPROTOCOL DEBUG | title=%s",
-                            page.title(),
+                        logger.warning(
+                            "theprotocol.it: no offers or empty-results message detected for %s",
+                            url,
                         )
-                        logger.error(
-                            "THEPROTOCOL DEBUG | url=%s",
-                            page.url,
-                        )
-                        logger.error(
-                            "THEPROTOCOL DEBUG | body=%s",
-                            page.locator("body").inner_text()[:3000],
-                        )
+                        return []
 
-                        page.screenshot(
-                            path="theprotocol_debug.png",
-                            full_page=True,
-                        )
+                    # Check whether the page contains any offers.
+                    cards = page.locator(THEPROTOCOL_CARD_SELECTOR)
 
-                        with open(
-                            "theprotocol_debug.html",
-                            "w",
-                            encoding="utf-8",
-                        ) as file:
-                            file.write(page.content())
+                    if cards.count() == 0:
+                        logger.info("theprotocol.it: no offers matching filters")
+                        return []
 
-                        raise
-
+                    # Scroll to load dynamically rendered offers.
                     previous_count = 0
                     stable_rounds = 0
 
                     for _ in range(12):
                         page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-                        page.wait_for_timeout(1000)
 
-                        current_count = page.locator(THEPROTOCOL_CARD_SELECTOR).count()
+                        page.wait_for_timeout(800)
+
+                        current_count = cards.count()
 
                         if current_count == previous_count:
                             stable_rounds += 1
@@ -127,14 +125,16 @@ class TheProtocolScraper(BaseScraper):
 
                         previous_count = current_count
 
+                    # Extract offers.
                     offers: list[dict[str, Any]] = []
                     seen_urls: set[str] = set()
 
-                    cards = page.locator(THEPROTOCOL_CARD_SELECTOR)
-
                     for index, link in enumerate(cards.all(), start=1):
                         try:
-                            offer = theprotocol_card_to_record(link, url)
+                            offer = theprotocol_card_to_record(
+                                link,
+                                url,
+                            )
 
                             if not offer:
                                 logger.warning(
@@ -143,8 +143,10 @@ class TheProtocolScraper(BaseScraper):
                                 )
                                 continue
 
-                            if offer["url"] not in seen_urls:
-                                seen_urls.add(offer["url"])
+                            offer_url = offer.get("url")
+
+                            if offer_url and offer_url not in seen_urls:
+                                seen_urls.add(offer_url)
                                 offers.append(offer)
 
                         except Exception:
