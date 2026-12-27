@@ -23,7 +23,10 @@ class TheProtocolScraper(BaseScraper):
     output_file = "filter_theprotocol_offers.json"
     source = "scraper_theprotocol"
 
-    NO_RESULTS_TEXT = "None of the offers meet your criteria."
+    NO_RESULTS_TEXTS = (
+        "Nie znaleźliśmy oferty, której szukasz",
+        "None of the offers meet your criteria.",
+    )
 
     def __init__(self) -> None:
         self.urls = scraper_config.get_list(["scraper_theprotocolit", "urls"])
@@ -74,25 +77,25 @@ class TheProtocolScraper(BaseScraper):
                     try:
                         page.wait_for_function(
                             """
-                            (selector, noResultsText) => {
+                            (selector, noResultsTexts) => {
                                 const offers = document.querySelectorAll(selector);
 
                                 const bodyText = document.body?.innerText || "";
 
                                 return offers.length > 0 ||
-                                       bodyText.includes(noResultsText);
+                                       noResultsTexts.some((text) => bodyText.includes(text));
                             }
                             """,
                             arg=[
                                 THEPROTOCOL_CARD_SELECTOR,
-                                self.NO_RESULTS_TEXT,
+                                self.NO_RESULTS_TEXTS,
                             ],
                             timeout=15000,
                         )
 
                     except PlaywrightTimeoutError:
-                        logger.warning(
-                            "theprotocol.it: no offers or empty-results message detected for %s",
+                        logger.error(
+                            "theprotocol.it: timed out waiting for offers or a known empty-results message for %s",
                             url,
                         )
                         return []
